@@ -2,12 +2,13 @@
 import json
 import math
 import sys
+from itertools import combinations
 
 import networkx as nx
 import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import floyd_warshall, minimum_spanning_tree
+from scipy.sparse.csgraph import dijkstra, floyd_warshall, minimum_spanning_tree
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
@@ -500,6 +501,76 @@ def tighten(points, nodes, links, fixed):
     return xy.tolist()
 
 
+def share_stems(points, nodes, links, fixed):
+    """Let two routes leave a hub together before they diverge.
+
+    A short step on the bisector helps if the angle is under 120 degrees.
+    Only test the cells that lose their last line when removing both arms.
+    """
+    xy = list(np.asarray(nodes))
+    network = nx.Graph()
+    network.add_nodes_from(range(len(xy)))
+    covered = np.zeros(len(points), dtype=int)
+
+    def add(i, j):
+        service = line_distances(points, xy[i], xy[j]) <= 0.9993
+        network.add_edge(i, j, service=service)
+        covered[:] += service
+
+    for i, j in links:
+        add(i, j)
+
+    for hub, start in enumerate(xy[:len(nodes)]):
+        if hub >= fixed and network.degree(hub) <= 2:
+            continue
+        best_saving = 0.01
+        best = None
+        for i, j in combinations(network[hub], 2):
+            a, b = xy[i], xy[j]
+            da, db = math.dist(start, a), math.dist(start, b)
+            if min(da, db) < 0.05:
+                continue
+            direction = (a - start) / da + (b - start) / db
+            norm = np.linalg.norm(direction)
+            if norm <= 1:
+                continue
+            remaining = covered - network[hub][i]['service'] - network[hub][j]['service']
+            required = points[(covered > 0) & (remaining == 0)]
+            for fraction in (0.1, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0):
+                stem = fraction * min(da, db)
+                split = start + direction * (stem / norm)
+                distances = math.dist(a, split), math.dist(b, split)
+                saving = da + db - stem - sum(distances)
+                if saving <= best_saving or min(distances) < 1e-7 or np.max(np.abs(split)) > 30.4:
+                    continue
+                nearest = np.minimum.reduce([line_distances(required, split, tip)
+                                             for tip in (start, a, b)])
+                if np.all(nearest <= 0.9993):
+                    best_saving = saving
+                    best = i, j, split
+        if best is None:
+            continue
+        i, j, split = best
+        for tip in (i, j):
+            covered -= network[hub][tip]['service']
+            network.remove_edge(hub, tip)
+        junction = len(xy)
+        xy.append(split)
+        for tip in (hub, i, j):
+            add(junction, tip)
+    return np.asarray(xy).tolist(), list(network.edges())
+
+
+def mean_detour(nodes, links, straight, pairs):
+    # Explicit sparse edges preserve zero-length joins after tightening.
+    a, b = np.array(links).T
+    xy = np.asarray(nodes)
+    length = np.linalg.norm(xy[a] - xy[b], axis=1)
+    graph = csr_matrix((length, (a, b)), shape=(len(nodes), len(nodes)))
+    routes = dijkstra(graph, directed=False, indices=np.arange(len(straight)))
+    return np.mean(routes[pairs] / straight[pairs])
+
+
 def solve(city):
     people = np.asarray(city['people'], dtype=float)
     points, weight = people[:, :2], people[:, 2]
@@ -529,15 +600,19 @@ def solve(city):
         nodes = tighten(points, nodes, links, len(peaks))
         length = sum(math.dist(nodes[i], nodes[j]) for i, j in links)
         # A shorter route can send many trips the long way around.
-        graph = nx.Graph()
-        graph.add_nodes_from(range(len(nodes)))
-        graph.add_weighted_edges_from((i, j, math.dist(nodes[i], nodes[j])) for i, j in links)
-        paths = floyd_warshall(nx.to_numpy_array(graph), directed=False)
-        detour = np.mean(paths[pairs] / distances[pairs])
+        detour = mean_detour(nodes, links, distances, pairs)
         cost = length + 600 * max(0, detour - 1.39)
         if cost < best:
             best = cost
+            detour_limit = max(1.39, detour + 0.003)
             result = {'nodes': nodes, 'links': links, 'peaks': list(range(len(peaks)))}
+    shared, edges = share_stems(points, result['nodes'], result['links'], len(peaks))
+    if len(shared) > len(result['nodes']):
+        taut = tighten(points, shared, edges, len(peaks))
+        for layout in (taut, shared):
+            if mean_detour(layout, edges, distances, pairs) <= detour_limit:
+                result.update(nodes=layout, links=edges)
+                break
     return result
 
 
