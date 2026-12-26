@@ -571,6 +571,26 @@ def mean_detour(nodes, links, straight, pairs):
     return np.mean(routes[pairs] / straight[pairs])
 
 
+def cutoff_fraction(nodes, links, fixed):
+    """Bound the fraction of track whose loss can disconnect two peaks."""
+    graph = nx.Graph()
+    graph.add_weighted_edges_from((i, j, math.dist(nodes[i], nodes[j])) for i, j in links)
+    length = graph.size(weight='weight')
+    # Collapse each redundant block to one vertex. Pruning the leaves of
+    # this tree removes even a dangling loop connected by a single bridge.
+    bridges = list(nx.bridges(graph))
+    graph.remove_edges_from(bridges)
+    block = {node: k for k, group in enumerate(nx.connected_components(graph))
+             for node in group}
+    tree = nx.Graph()
+    tree.add_weighted_edges_from((block[i], block[j], math.dist(nodes[i], nodes[j]))
+                                 for i, j in bridges)
+    hubs = {block[i] for i in range(fixed)}
+    while leaves := [i for i, degree in tree.degree if degree == 1 and i not in hubs]:
+        tree.remove_nodes_from(leaves)
+    return tree.size(weight='weight') / length
+
+
 def solve(city):
     people = np.asarray(city['people'], dtype=float)
     points, weight = people[:, :2], people[:, 2]
@@ -584,6 +604,12 @@ def solve(city):
     # The coverage cap grows with concentration. In sparse suburbs the
     # dominant cost is the length of redundant trunk routes.
     target = min(0.742 + 0.042 * compact, 0.12 + 0.68 * urban + 0.079 * compact)
+    # In a wide, low-density catchment the last few percent need long
+    # feeders. Keep the full target for dense cores and compact cities.
+    radius = np.average(np.linalg.norm(points, axis=1), weights=weight)
+    dense_share = weight[weight > 5000].sum() / weight.sum()
+    discount = 0.02 * max(0, radius - 14) * np.clip((0.6 - dense_share) / 0.3, 0, 1)
+    target -= min(0.07, max(0, target - 0.66), discount)
     exposure = np.clip(0.23 - 1.75 * (urban - 0.655), 0.012, 0.24)
     # Dispersed outer peaks in a narrow urban corridor can make full bypass
     # loops very long. Allow slightly more single-track ends in this case.
@@ -608,9 +634,12 @@ def solve(city):
             result = {'nodes': nodes, 'links': links, 'peaks': list(range(len(peaks)))}
     shared, edges = share_stems(points, result['nodes'], result['links'], len(peaks))
     if len(shared) > len(result['nodes']):
+        cutoff = cutoff_fraction(result['nodes'], result['links'], len(peaks))
+        cutoff_limit = max(exposure, cutoff) + 0.012
         taut = tighten(points, shared, edges, len(peaks))
         for layout in (taut, shared):
-            if mean_detour(layout, edges, distances, pairs) <= detour_limit:
+            if (mean_detour(layout, edges, distances, pairs) <= detour_limit
+                    and cutoff_fraction(layout, edges, len(peaks)) <= cutoff_limit):
                 result.update(nodes=layout, links=edges)
                 break
     return result
