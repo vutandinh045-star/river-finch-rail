@@ -283,6 +283,65 @@ def shape_corridors(points, weight, peaks, edges):
     return nodes, links, counts > 0
 
 
+def bend_before_branching(points, weight, nodes, links, served, target):
+    """Compare a small change of alignment to building a separate feeder.
+
+    Aim at the near edge of an unserved cell's walking radius. A bend can
+    serve several cells. Count gains and losses across both legs together
+    and charge the bend only for the extra track it requires.
+    """
+    deficit = target * weight.sum() - weight[served].sum()
+    if deficit <= 0:
+        return
+    spatial = cKDTree(points)
+    counts = np.zeros(len(points), dtype=int)
+    segments = []
+    for i, j in links:
+        a, b = np.array(nodes[i]), np.array(nodes[j])
+        length = math.dist(a, b)
+        local = spatial.query_ball_point((a + b) / 2, length / 2 + 2.0)
+        ids = np.asarray(sorted(local), dtype=int)
+        near = line_distances(points[ids], a, b) <= 0.999
+        counts[ids[near]] += 1
+        segments.append((length, i, j, ids, near))
+
+    links.clear()
+    cost_per_km = 5.0 * np.quantile(weight, 0.85)
+    for length, i, j, ids, previous in sorted(segments, reverse=True):
+        if deficit > 0 and length > 1.0:
+            a, b = np.array(nodes[i]), np.array(nodes[j])
+            local = points[ids]
+            t = (local - a) @ (b - a) / length ** 2
+            foot = a + t[:, None] * (b - a)
+            gap = np.linalg.norm(local - foot, axis=1)
+            possible = np.flatnonzero((counts[ids] == 0) & (gap > 0.999)
+                                      & (gap < 1.85) & (t > 0.04) & (t < 0.96))
+            counts[ids[previous]] -= 1
+            marginal = weight[ids] * (counts[ids] == 0)
+            old = marginal[previous].sum()
+            best, chosen = 0.0, None
+            for k in possible:
+                joint = local[k] + (foot[k] - local[k]) * (0.998 / gap[k])
+                extra = math.dist(a, joint) + math.dist(joint, b) - length
+                if extra > 0.018 * length:
+                    continue
+                near = np.minimum(line_distances(local, a, joint),
+                                  line_distances(local, joint, b)) <= 0.999
+                gain = marginal[near].sum() - old
+                value = min(gain, deficit) - cost_per_km * extra
+                if value > best:
+                    best, chosen = value, (joint, near, gain)
+            if chosen is not None:
+                joint, previous, gain = chosen
+                deficit -= gain
+                links.append([i, len(nodes)])
+                i = len(nodes)
+                nodes.append(joint.tolist())
+            counts[ids[previous]] += 1
+        links.append([i, j])
+    served[:] = counts > 0
+
+
 def stations(points):
     """Cell centres and two-circle intersections are candidate branch termini."""
     pairs = cKDTree(points).query_pairs(1.995, output_type='ndarray')
@@ -591,6 +650,37 @@ def cutoff_fraction(nodes, links, fixed):
     return tree.size(weight='weight') / length
 
 
+def finish_corridors(points, weight, peaks, edges, target, exposure, distances, pairs, bend):
+    fixed = len(peaks)
+    nodes, links, served = shape_corridors(points, weight, peaks, edges)
+    if bend:
+        bend_before_branching(points, weight, nodes, links, served, target)
+    extend(points, weight, nodes, links, served, target)
+    nodes = trim(points, weight, nodes, links, fixed, target)
+    nodes = tighten(points, nodes, links, fixed)
+    detour = mean_detour(nodes, links, distances, pairs)
+    cutoff = cutoff_fraction(nodes, links, fixed)
+    shared, edges = share_stems(points, nodes, links, fixed)
+    if len(shared) > len(nodes):
+        taut = tighten(points, shared, edges, fixed)
+        for layout in (taut, shared):
+            new_detour = mean_detour(layout, edges, distances, pairs)
+            new_cutoff = cutoff_fraction(layout, edges, fixed)
+            if (new_detour <= max(1.39, detour + 0.003)
+                    and new_cutoff <= max(exposure, cutoff) + 0.012):
+                nodes, links = layout, edges
+                detour, cutoff = new_detour, new_cutoff
+                break
+    length = sum(math.dist(nodes[i], nodes[j]) for i, j in links)
+    # The all-peaks bridge count is conservative. It includes branches
+    # ending at remote peaks that may have no station. Give an overrun
+    # less weight when the city already needs long single-track branches.
+    bridge_price = 3 / (1 + 24 * exposure)
+    cost = (length + 600 * max(0, detour - 1.39)
+            + bridge_price * length * max(0, cutoff - exposure - 0.012))
+    return cost, {'nodes': nodes, 'links': links, 'peaks': list(range(fixed))}
+
+
 def solve(city):
     people = np.asarray(city['people'], dtype=float)
     points, weight = people[:, :2], people[:, 2]
@@ -608,41 +698,24 @@ def solve(city):
     # feeders. Keep the full target for dense cores and compact cities.
     radius = np.average(np.linalg.norm(points, axis=1), weights=weight)
     dense_share = weight[weight > 5000].sum() / weight.sum()
-    discount = 0.02 * max(0, radius - 14) * np.clip((0.6 - dense_share) / 0.3, 0, 1)
-    target -= min(0.07, max(0, target - 0.66), discount)
+    spread = np.clip((radius - 14) / 3.5, 0, 1)
+    peripheral = np.clip((0.72 - dense_share) / 0.40, 0, 1)
+    target -= min(max(0, target - 0.635), 0.115 * spread * peripheral)
     exposure = np.clip(0.23 - 1.75 * (urban - 0.655), 0.012, 0.24)
+    exposure = max(exposure, 0.065 * spread * peripheral)
     # Dispersed outer peaks in a narrow urban corridor can make full bypass
     # loops very long. Allow slightly more single-track ends in this case.
     distances = cdist(peaks, peaks)
     isolated = np.partition(distances, 1, axis=1)[:, 1].max()
     exposure = max(exposure, np.clip((isolated - 9) * 0.013, 0, 0.08))
     variants = backbone(peaks, exposure, points, weight)
-    best = float('inf')
     pairs = np.triu_indices(len(peaks), 1)
-    for edges in variants:
-        nodes, links, served = shape_corridors(points, weight, peaks, edges)
-        extend(points, weight, nodes, links, served, target)
-        nodes = trim(points, weight, nodes, links, len(peaks), target)
-        nodes = tighten(points, nodes, links, len(peaks))
-        length = sum(math.dist(nodes[i], nodes[j]) for i, j in links)
-        # A shorter route can send many trips the long way around.
-        detour = mean_detour(nodes, links, distances, pairs)
-        cost = length + 600 * max(0, detour - 1.39)
-        if cost < best:
-            best = cost
-            detour_limit = max(1.39, detour + 0.003)
-            result = {'nodes': nodes, 'links': links, 'peaks': list(range(len(peaks)))}
-    shared, edges = share_stems(points, result['nodes'], result['links'], len(peaks))
-    if len(shared) > len(result['nodes']):
-        cutoff = cutoff_fraction(result['nodes'], result['links'], len(peaks))
-        cutoff_limit = max(exposure, cutoff) + 0.012
-        taut = tighten(points, shared, edges, len(peaks))
-        for layout in (taut, shared):
-            if (mean_detour(layout, edges, distances, pairs) <= detour_limit
-                    and cutoff_fraction(layout, edges, len(peaks)) <= cutoff_limit):
-                result.update(nodes=layout, links=edges)
-                break
-    return result
+    # Compare finished layouts, since joining two branches can change which
+    # alignment is shorter and can push a trip over the detour threshold.
+    layouts = (finish_corridors(points, weight, peaks, edges, target, exposure,
+                                distances, pairs, bend)
+               for edges in variants for bend in (False, True))
+    return min(layouts, key=lambda trial: trial[0])[1]
 
 
 if __name__ == '__main__':
