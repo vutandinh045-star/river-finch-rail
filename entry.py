@@ -711,7 +711,12 @@ def solve(city):
     dense_share = weight[weight > 5000].sum() / weight.sum()
     spread = np.clip((radius - 14) / 3.5, 0, 1)
     peripheral = np.clip((0.72 - dense_share) / 0.40, 0, 1)
-    target -= min(max(0, target - 0.635), 0.115 * spread * peripheral)
+    # Long, dispersed catchments have fewer residents per kilometre near
+    # the tips. Reduce the feeder budget gradually beyond the inner belt.
+    outer = np.clip((radius - 17) / 2, 0, 1)
+    wide = np.clip((footprint - 1050) / 400, 0, 1)
+    floor = 0.625 - (0.105 * outer + 0.04 * wide) * peripheral
+    target -= min(max(0, target - floor), 0.22 * spread * peripheral)
     exposure = np.clip(0.23 - 1.75 * (urban - 0.655), 0.012, 0.24)
     exposure = max(exposure, 0.065 * spread * peripheral)
     # Dispersed outer peaks in a narrow urban corridor can make full bypass
