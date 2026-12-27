@@ -359,7 +359,10 @@ def extend(points, weight, nodes, links, served, target):
     goal = (1 - target) * weight.sum()
     if weight[remaining].sum() <= goal:
         return
-    candidates = stations(points[remaining])
+    initial = np.flatnonzero(remaining)
+    candidates = stations(points[initial])
+    cells = len(initial)
+    walking_radius = 0.999
     neighborhood = cKDTree(candidates).sparse_distance_matrix(
         cKDTree(points), 0.9994, output_type='coo_matrix')
     incidence = csr_matrix((np.ones(neighborhood.nnz), (neighborhood.row, neighborhood.col)),
@@ -389,25 +392,33 @@ def extend(points, weight, nodes, links, served, target):
         if weight[remaining].sum() <= goal:
             break
         gain = incidence @ (weight * remaining)
-        # Value people near the entire extension, including its midpoint.
+        # A branch aimed at one cell can end at the edge of its walking
+        # radius. The other candidates already lie between pairs of cells.
         value = gain / (nearest + 0.12)
+        gain[:cells] = weight[initial] * remaining[initial]
+        spur_length = np.maximum(0, nearest[:cells] - walking_radius)
+        value[:cells] = gain[:cells] / (spur_length + 0.06)
         shortlist = np.argpartition(-value, min(45, len(value) - 1))[:46]
-        best = -1
-        choice = int(shortlist[0])
+        best = 0
+        choice = None
         for k in shortlist:
             if gain[k] <= 0:
                 continue
             a, b = feet[k], candidates[k]
+            if k < cells:
+                b = b + (a - b) * min(1, walking_radius / max(nearest[k], 1e-12))
+            # Count residents along the whole spur, including its midpoint.
             near = line_distances(points, a, b) <= 0.999
-            benefit = weight[remaining & near].sum() / (nearest[k] + 0.12)
+            benefit = weight[remaining & near].sum() / (math.dist(a, b) + 0.06)
             if benefit > best:
                 choice, best = k, benefit
-        if gain[choice] <= 0:
+                end = b
+                newly_served = near
+        if choice is None:
             break
         idx = anchor[choice]
         i, j = segments[idx]
         start = feet[choice]
-        end = candidates[choice]
         if math.dist(start, nodes[i]) < 1e-7:
             root = i
         elif math.dist(start, nodes[j]) < 1e-7:
@@ -416,12 +427,12 @@ def extend(points, weight, nodes, links, served, target):
             root = len(nodes)
             nodes.append(start.tolist())
             cuts[idx].append((math.dist(nodes[i], start), root))
-        if nearest[choice] > 1e-8:
+        if math.dist(start, end) > 1e-8:
             segments.append((root, len(nodes)))
             nodes.append(end.tolist())
             cuts.append([])
             add_segment(len(segments) - 1)
-        remaining[line_distances(points, start, end) <= 0.999] = False
+        remaining[newly_served] = False
 
     links.clear()
     for (i, j), extra in zip(segments, cuts):
